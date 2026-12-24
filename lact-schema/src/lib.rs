@@ -3,9 +3,7 @@
 
 #[cfg(feature = "args")]
 pub mod args;
-pub mod config;
 pub mod i18n;
-mod profiles;
 pub mod request;
 mod response;
 
@@ -24,7 +22,7 @@ use amdgpu_sysfs::{
     },
     hw_mon::Temperature,
 };
-use indexmap::{IndexMap, IndexSet};
+use indexmap::IndexMap;
 use nvml_wrapper::enums::device::PowerMizerMode;
 
 use serde::{Deserialize, Serialize, de::value::StrDeserializer};
@@ -34,10 +32,9 @@ use std::{
     convert::Infallible,
     fmt::{self, Debug, Display, Write},
     str::FromStr,
-    sync::Arc,
 };
 
-use crate::{config::ProfileHooks, i18n::LANGUAGE_LOADER};
+use crate::i18n::LANGUAGE_LOADER;
 
 pub const GIT_COMMIT: &str = env!("VERGEN_GIT_SHA");
 
@@ -907,116 +904,6 @@ pub enum InitramfsType {
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootArgConfigurator {
     RpmOstree,
-}
-
-#[skip_serializing_none]
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct PmfwOptions {
-    pub acoustic_limit: Option<u32>,
-    pub acoustic_target: Option<u32>,
-    pub minimum_pwm: Option<u32>,
-    pub target_temperature: Option<u32>,
-    pub zero_rpm: Option<bool>,
-    pub zero_rpm_threshold: Option<u32>,
-}
-
-impl PmfwOptions {
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
-}
-
-#[skip_serializing_none]
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct NvidiaThermalOptions {
-    pub target_temperature: Option<u32>,
-}
-
-impl NvidiaThermalOptions {
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
-}
-
-#[skip_serializing_none]
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
-pub struct FanOptions<'a> {
-    pub id: &'a str,
-    pub enabled: bool,
-    pub mode: Option<FanControlMode>,
-    pub static_speed: Option<f32>,
-    pub curve: Option<FanCurveMap>,
-    #[serde(default)]
-    pub pmfw: PmfwOptions,
-    pub spindown_delay_ms: Option<u64>,
-    pub change_threshold: Option<u64>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Default)]
-pub struct ProfilesInfo {
-    pub profiles: IndexMap<String, Option<ProfileRule>>,
-    #[serde(default)]
-    pub profile_hooks: IndexMap<String, ProfileHooks>,
-    pub current_profile: Option<String>,
-    pub auto_switch: bool,
-    pub watcher_state: Option<ProfileWatcherState>,
-}
-
-impl PartialEq for ProfilesInfo {
-    fn eq(&self, other: &Self) -> bool {
-        self.profiles.as_slice() == other.profiles.as_slice()
-            && self.profile_hooks.as_slice() == other.profile_hooks.as_slice()
-            && self.current_profile == other.current_profile
-            && self.auto_switch == other.auto_switch
-    }
-}
-
-#[skip_serializing_none]
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(tag = "type", content = "filter", rename_all = "lowercase")]
-pub enum ProfileRule {
-    Process(ProcessProfileRule),
-    Gamemode(Option<ProcessProfileRule>),
-    And(Vec<ProfileRule>),
-    Or(Vec<ProfileRule>),
-}
-
-impl Default for ProfileRule {
-    fn default() -> Self {
-        Self::Process(ProcessProfileRule::default())
-    }
-}
-
-#[skip_serializing_none]
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct ProcessProfileRule {
-    pub name: Arc<str>,
-    pub args: Option<String>,
-}
-
-impl Default for ProcessProfileRule {
-    fn default() -> Self {
-        Self {
-            name: String::new().into(),
-            args: None,
-        }
-    }
-}
-
-pub type ProfileProcessMap = IndexMap<i32, ProfileProcessInfo>;
-
-#[derive(Serialize, Deserialize, Clone, Default)]
-pub struct ProfileWatcherState {
-    pub process_list: ProfileProcessMap,
-    pub gamemode_games: IndexSet<i32>,
-    pub process_names_map: HashMap<Arc<str>, HashSet<i32>>,
-}
-
-#[allow(clippy::module_name_repetitions)]
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct ProfileProcessInfo {
-    pub name: Arc<str>,
-    pub cmdline: Box<str>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]

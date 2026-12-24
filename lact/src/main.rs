@@ -7,7 +7,6 @@ fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|| Command::Gui(GuiArgs::default()));
 
     match command {
-        Command::Daemon => lact_daemon::run(),
         Command::Gui(gui_args) => run_gui(gui_args),
         Command::Cli(cli_args) => lact_cli::run(cli_args),
     }

@@ -14,9 +14,6 @@ use lact_schema::ProcessList;
 use nvidia::NvidiaGpuController;
 use tokio::join;
 
-pub const VENDOR_NVIDIA: &str = "10DE";
-
-use crate::config::Config;
 use crate::server::handler::{AMD_DRM, INTEL_DRM};
 use crate::server::opencl::get_opencl_info;
 use crate::server::vulkan::get_vulkan_info;
@@ -24,21 +21,20 @@ use amdgpu_sysfs::gpu_handle::power_profile_mode::PowerProfileModesTable;
 use anyhow::Context;
 use anyhow::anyhow;
 use futures::{FutureExt, future::LocalBoxFuture};
-use lact_schema::{
-    ClocksInfo, DeviceInfo, DeviceStats, GpuPciInfo, PciInfo, PowerStates, config::GpuConfig,
-};
+use lact_schema::{ClocksInfo, DeviceInfo, DeviceStats, GpuPciInfo, PciInfo, PowerStates};
 use std::io;
 use std::os::fd::OwnedFd;
 use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::{collections::HashMap, fs, path::PathBuf, rc::Rc};
-use tokio::{sync::Notify, task::JoinHandle};
 use tracing::{error, warn};
 
 pub type DynGpuController = Box<dyn GpuController>;
-type FanControlHandle = (Rc<Notify>, JoinHandle<()>);
-const DEFAULT_FAN_INTERVAL_MS: u64 = 500;
 
+/// Read-only view of a GPU device.
+///
+/// This trait intentionally exposes only probing/reading operations. It never
+/// writes to the GPU, its fan, or any system configuration.
 pub trait GpuController {
     fn controller_type(&self) -> &'static str;
 
@@ -75,25 +71,13 @@ pub trait GpuController {
 
     fn friendly_name(&self) -> Option<String>;
 
-    fn apply_config<'a>(&'a self, config: &'a GpuConfig) -> LocalBoxFuture<'a, anyhow::Result<()>>;
+    fn get_stats(&self) -> DeviceStats;
 
-    fn get_stats(&self, gpu_config: Option<&GpuConfig>) -> DeviceStats;
+    fn get_clocks_info(&self) -> anyhow::Result<ClocksInfo>;
 
-    fn get_clocks_info(&self, gpu_config: Option<&GpuConfig>) -> anyhow::Result<ClocksInfo>;
-
-    fn get_power_states(&self, gpu_config: Option<&GpuConfig>) -> PowerStates;
-
-    fn reset_pmfw_settings(&self) {}
-
-    fn cleanup(&self) -> LocalBoxFuture<'_, ()> {
-        async {}.boxed_local()
-    }
-
-    fn reset_clocks(&self) -> anyhow::Result<()>;
+    fn get_power_states(&self) -> PowerStates;
 
     fn get_power_profile_modes(&self) -> anyhow::Result<PowerProfileModesTable>;
-
-    fn vbios_dump(&self) -> anyhow::Result<Vec<u8>>;
 
     fn process_list(&self) -> anyhow::Result<ProcessList>;
 
@@ -246,18 +230,12 @@ pub(crate) fn build_controller_info(
     })
 }
 
-#[cfg_attr(any(not(feature = "nvidia"), test), allow(unused_variables))]
-pub(crate) fn init_controller(
-    common: CommonControllerInfo,
-    config: &Config,
-) -> anyhow::Result<Box<dyn GpuController>> {
+pub(crate) fn init_controller(common: CommonControllerInfo) -> anyhow::Result<Box<dyn GpuController>> {
     static INIT_MUTEX: Mutex<()> = Mutex::new(());
-
-    #[cfg(not(feature = "nvidia"))]
-    let _ = config;
 
     // SAFETY: We use global LazyLock to make sure it's safe.
     // Loading of shared libaries is unsafe
+    // https://github.com/Umio-Yasuno/libdrm-amdgpu-sys-rs/issues/12
     // https://docs.rs/libloading/0.8.8/libloading/struct.Library.html#method.new
     let _guard = INIT_MUTEX.lock().unwrap();
 
@@ -290,20 +268,15 @@ pub(crate) fn init_controller(
         use crate::server::gpu_controller::nvidia::nvapi::NvApi;
         use tracing::info;
 
-        if config.daemon.disable_nvapi == Some(true) {
-            info!("NvAPI support is disabled");
-            None
-        } else {
-            NvApi::new()
-                .map(|nvapi| {
-                    info!("NvAPI library loaded");
-                    Rc::new(nvapi)
-                })
-                .inspect_err(|err| {
-                    warn!("could not load NvAPI library: {err:#}");
-                })
-                .ok()
-        }
+        NvApi::new()
+            .map(|nvapi| {
+                info!("NvAPI library loaded");
+                Rc::new(nvapi)
+            })
+            .inspect_err(|err| {
+                warn!("could not load NvAPI library: {err:#}");
+            })
+            .ok()
     });
 
     #[cfg(not(feature = "nvidia"))]

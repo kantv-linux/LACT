@@ -15,16 +15,14 @@ use adw::prelude::{
     PreferencesPageExt, PreferencesRowExt,
 };
 use gtk::prelude::{
-    ButtonExt, EditableExt, ListBoxRowExt, OrientableExt, ToggleButtonExt, WidgetExt,
+    ButtonExt, EditableExt, OrientableExt, ToggleButtonExt, WidgetExt,
 };
 use i18n_embed::LanguageLoader;
 use i18n_embed_fl::fl;
-use lact_schema::SystemInfo;
 use relm4::{ComponentParts, ComponentSender};
 
 pub struct PreferencesDialog {
     parent: adw::ApplicationWindow,
-    system_info: SystemInfo,
     languages: Vec<String>,
 }
 
@@ -38,7 +36,7 @@ pub enum PreferencesDialogMsg {
 
 #[relm4::component(pub)]
 impl relm4::Component for PreferencesDialog {
-    type Init = (SystemInfo, adw::ApplicationWindow);
+    type Init = adw::ApplicationWindow;
     type Input = PreferencesDialogMsg;
     type Output = ();
     type CommandOutput = ();
@@ -199,50 +197,18 @@ impl relm4::Component for PreferencesDialog {
                         },
                     },
                 },
-
-                add = &adw::PreferencesGroup {
-                    set_title: &fl!(I18N, "daemon"),
-
-                    adw::ActionRow {
-                        set_title: &fl!(I18N, "disable-amd-oc"),
-                        set_activatable: true,
-                        add_suffix = &gtk::Image {
-                            set_icon_name: Some("go-next-symbolic"),
-                        },
-
-                        #[watch]
-                        set_visible: model.system_info.amdgpu_overdrive_enabled.is_some(),
-
-                        connect_activated => move |_| {
-                            APP_BROKER.send(AppMsg::ShowOverdriveDialog);
-                        },
-                    },
-
-                    adw::ActionRow {
-                        set_title: &fl!(I18N, "reset-all-config"),
-                        set_activatable: true,
-                        add_css_class: "error",
-                        add_suffix = &gtk::Image {
-                            set_icon_name: Some("go-next-symbolic"),
-                        },
-                        connect_activated => move |_| {
-                            APP_BROKER.send(AppMsg::ResetConfig);
-                        },
-                    },
-                },
             },
         }
     }
 
     fn init(
-        (system_info, parent): Self::Init,
+        parent: Self::Init,
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let (languages, language_names, selected_language) = build_language_list();
         let model = PreferencesDialog {
             parent,
-            system_info,
             languages,
         };
         let widgets = view_output!();
@@ -291,12 +257,16 @@ impl relm4::Component for PreferencesDialog {
 }
 
 fn build_language_list() -> (Vec<String>, gtk::StringList, u32) {
-    let languages: Vec<String> = I18N
+    // Only these languages are offered in the dropdown; the other bundled
+    // locales stay available for the "System Default" fallback.
+    let mut languages: Vec<String> = I18N
         .available_languages(&Localizations)
         .expect("Could not list GUI languages")
         .into_iter()
         .map(|language| language.to_string())
+        .filter(|language| matches!(language.as_str(), "en" | "zh-Hans"))
         .collect();
+    languages.sort();
 
     let selected_language = CONFIG
         .read()

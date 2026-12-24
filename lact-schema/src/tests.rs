@@ -1,7 +1,6 @@
-use crate::{FanControlMode, FanOptions, PmfwOptions, Pong, Request, Response, clean_gpu_name};
+use crate::{Pong, Request, Response, clean_gpu_name};
 use anyhow::anyhow;
 use serde_json::json;
-use std::collections::BTreeMap;
 
 #[test]
 fn ping_requset() {
@@ -60,30 +59,15 @@ fn error_response() {
 }
 
 #[test]
-fn set_fan_clocks() {
+fn deserialize_device_stats() {
     let value = r#"{
-        "command": "set_fan_control",
+        "command": "device_stats",
         "args": {
-            "id": "123",
-            "enabled": true,
-            "mode": "curve",
-            "curve": {
-                "30": 30.0,
-                "50": 50.0
-            }
+            "id": "123"
         }
     }"#;
     let request: Request = serde_json::from_str(value).unwrap();
-    let expected_request = Request::SetFanControl(FanOptions {
-        id: "123",
-        enabled: true,
-        mode: Some(FanControlMode::Curve),
-        static_speed: None,
-        curve: Some(BTreeMap::from([(30, 30.0), (50, 50.0)])),
-        pmfw: PmfwOptions::default(),
-        spindown_delay_ms: None,
-        change_threshold: None,
-    });
+    let expected_request = Request::DeviceStats { id: "123" };
     assert_eq!(expected_request, request);
 }
 

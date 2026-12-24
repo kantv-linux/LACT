@@ -174,8 +174,8 @@ mod benches {
                 let stats = DeviceStats {
                     busy_percent: Some(3),
                     clockspeed: ClockspeedStats {
-                        gpu_clockspeed: Some(2500 / (sec as u64 % 5 + 1)),
-                        vram_clockspeed: Some(1000 / (sec as u64 % 5 + 1)),
+                        gpu_clockspeed: Some(500),
+                        vram_clockspeed: Some(1000),
                         target_gpu_clockspeed: None,
                         sensors: IndexMap::new(),
                     },
@@ -221,10 +221,7 @@ mod benches {
                             display_only: false,
                         },
                     )]),
-                    voltage: VoltageStats {
-                        gpu: Some(1200 / (sec as u64 % 5 + 1)),
-                        sensors: HashMap::new(),
-                    },
+                    voltage: VoltageStats::default(),
                     vram: VramStats {
                         total: Some(17163091968),
                         used: Some(668274688),

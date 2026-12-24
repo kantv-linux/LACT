@@ -33,14 +33,11 @@ const QUERY_NVAPI_GPU_THERM_CHANNEL_GET_INFO: u32 = 0x0bc8163d;
 const QUERY_NVAPI_GPU_THERM_CHANNEL_GET_STATUS: u32 = 0x65fe3aad;
 const QUERY_NVAPI_GPU_CLIENT_VOLT_RAILS_GET_STATUS: u32 = 0x465f9bcf;
 const QUERY_NVAPI_GPU_CLIENT_VOLT_RAILS_GET_CONTROL: u32 = 0x9df23ca1;
-const QUERY_NVAPI_GPU_CLIENT_VOLT_RAILS_SET_CONTROL: u32 = 0xb9306d9b;
 const QUERY_NVAPI_GPU_CLOCK_CLIENT_CLK_VF_POINTS_GET_STATUS: u32 = 0x21537ad4;
 const QUERY_NVAPI_GPU_CLOCK_CLIENT_CLK_VF_POINTS_GET_INFO: u32 = 0x507b4b59;
-const QUERY_NVAPI_GPU_CLOCK_CLIENT_CLK_VF_POINTS_SET_CONTROL: u32 = 0x733e009;
 const QUERY_NVAPI_GPU_CLOCK_CLIENT_CLK_VF_POINTS_GET_CONTROL: u32 = 0x23f1b133;
 const QUERY_NVAPI_GPU_CLOCK_CLK_DOMAINS_GET_INFO: u32 = 0x57b5a5df;
 const QUERY_NVAPI_GPU_CLOCK_CLK_DOMAINS_GET_CONTROL: u32 = 0xf58938f5;
-const QUERY_NVAPI_GPU_CLOCK_CLK_DOMAINS_SET_CONTROL: u32 = 0xd14b69cf;
 const QUERY_NVAPI_GPU_REGISTER_OP: u32 = 0x2eb3c140;
 const QUERY_NVAPI_GPU_GET_ALL_CLOCKS: u32 = 0x1bd69f49;
 
@@ -172,24 +169,6 @@ impl NvApi {
         Ok(data)
     }
 
-    pub unsafe fn client_volt_rails_set_control(
-        &self,
-        handle: NvPhysicalGpuHandle,
-        percent: u8,
-    ) -> anyhow::Result<()> {
-        let mut data = ClientVoltRailsControlV1 {
-            percent_delta: percent,
-            ..Default::default()
-        };
-        self.physical_gpu_query(
-            handle,
-            &mut data,
-            QUERY_NVAPI_GPU_CLIENT_VOLT_RAILS_SET_CONTROL,
-        )?;
-
-        Ok(())
-    }
-
     pub unsafe fn clock_client_clk_vf_points_get_info(
         &self,
         handle: NvPhysicalGpuHandle,
@@ -243,20 +222,6 @@ impl NvApi {
         Ok(data)
     }
 
-    pub unsafe fn clock_client_clk_vf_points_set_control(
-        &self,
-        handle: NvPhysicalGpuHandle,
-        mut control: ClockClientClkVfPointsControlV1,
-    ) -> anyhow::Result<()> {
-        self.physical_gpu_query(
-            handle,
-            &mut control,
-            QUERY_NVAPI_GPU_CLOCK_CLIENT_CLK_VF_POINTS_SET_CONTROL,
-        )?;
-
-        Ok(())
-    }
-
     pub unsafe fn clock_clk_domains_get_info(
         &self,
         handle: NvPhysicalGpuHandle,
@@ -289,20 +254,6 @@ impl NvApi {
         )?;
 
         Ok(data)
-    }
-
-    pub unsafe fn clock_clk_domains_set_control(
-        &self,
-        handle: NvPhysicalGpuHandle,
-        mut control: ClockClkDomainsControlV2,
-    ) -> anyhow::Result<()> {
-        self.physical_gpu_query(
-            handle,
-            &mut control,
-            QUERY_NVAPI_GPU_CLOCK_CLK_DOMAINS_SET_CONTROL,
-        )?;
-
-        Ok(())
     }
 
     unsafe fn enum_physical_gpus(&self) -> anyhow::Result<Vec<NvPhysicalGpuHandle>> {
@@ -987,36 +938,12 @@ impl ClockClkDomainControlV2 {
         }
     }
 
-    fn deltas_mut(&mut self, domain_type: NvU32) -> Option<&mut ClockClkDelta> {
-        unsafe {
-            match domain_type {
-                CLOCK_CLK_DOMAIN_TYPE_40_PROG => Some(&mut self.data.v40_prog.deltas),
-                CLOCK_CLK_DOMAIN_TYPE_50_PROG_PHYSICAL => {
-                    Some(&mut self.data.v50_prog_physical.deltas)
-                }
-                _ => None,
-            }
-        }
-    }
-
     pub fn freq_offset_khz(&self, domain_type: NvU32) -> Option<i32> {
         Some(self.deltas(domain_type)?.freq_delta_khz)
     }
 
-    pub fn set_freq_offset_khz(&mut self, domain_type: NvU32, value: i32) {
-        if let Some(deltas) = self.deltas_mut(domain_type) {
-            deltas.freq_delta_khz = value;
-        }
-    }
-
     pub fn rail1_voltage_offset_uv(&self, domain_type: NvU32) -> Option<i32> {
         Some(self.deltas(domain_type)?.volt_delta_uv[CLOCK_CLK_DELTA_VOLT_RAIL_MSVDD])
-    }
-
-    pub fn set_rail1_voltage_offset_uv(&mut self, domain_type: NvU32, value: i32) {
-        if let Some(deltas) = self.deltas_mut(domain_type) {
-            deltas.volt_delta_uv[CLOCK_CLK_DELTA_VOLT_RAIL_MSVDD] = value;
-        }
     }
 }
 

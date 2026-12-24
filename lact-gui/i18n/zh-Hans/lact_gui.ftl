@@ -1,3 +1,13 @@
+language = 语言
+language-system-default = 系统默认
+language-restart-notice = 重启 LACT 图形界面以应用语言更改。
+
+experimental-features = 实验性功能
+nvidia-pstate-offsets = NVIDIA 各 P 状态偏移
+nvidia-pstate-offsets-description = 显示非 P0 状态的偏移。默认禁用，因为没有已知的设备或驱动版本支持此功能。
+nvidia-clock-domains = 附加 NVIDIA 时钟域
+nvidia-clock-domains-description = 允许使用 XBAR/SYS/MSVDD 偏移进行超频。仅在少量硬件上测试过，且使用了未公开的 ABI。
+
 info-page = 硬件信息
 oc-page = 超频
 thermals-page = 散热
@@ -110,6 +120,7 @@ gpu-temp = 温度
 gpu-usage = GPU 使用率
 vram-clock = 显存时钟
 power-usage = 功耗
+extra-clocks = 额外时钟
 no-throttling = 无
 missing-stat = N/A
 vram-usage = 显存使用：
@@ -198,6 +209,11 @@ crash-page-title = 应用程序崩溃
 exit = 退出
 kibibyte = KiB
 displays-page = 显示信息
+process-monitor-page = 进程监控
+detach-page = 分离 { $page }
+page-detached = 此页面已在另一个窗口中打开。
+show-page-window = 聚焦窗口
+reattach-page = 返回主窗口
 hw-ip-info = 硬件 IP 信息
 confirm-settings = 确认设置
 settings-confirmation = 您想保存新设置吗？（在{ $seconds_left }秒后自动复原）

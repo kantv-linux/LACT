@@ -1,6 +1,6 @@
 [package]
 name = "lact-daemon"
-version = "0.10.3"
+version = "0.10.2"
 edition.workspace = true
 
 [features]
@@ -35,31 +35,24 @@ tokio = { workspace = true, features = [
 futures = { workspace = true }
 indexmap = { workspace = true }
 divan = { workspace = true, optional = true }
-serde_norway = { workspace = true }
 
 nvml-wrapper = { workspace = true }
 bitflags = "2.13.2"
 pciid-parser = { version = "0.8", features = ["serde"] }
-zbus = { workspace = true }
-zbus_polkit = { version = "6.0.0", default-features = false, features = ["tokio"] }
 libdrm_amdgpu_sys = { version = "0.9.0", default-features = false, features = [
     "dynamic_loading",
 ] }
 tar = "0.4.46"
 libflate = "2.3.2"
 os-release = "0.1.0"
-notify = { version = "8.2.2", default-features = false }
 libcopes = "1.0.0"
 libloading = "0.9.1"
 
-ureq = { version = "3.5.2", features = ["json", "rustls"] }
-libdisplay-info = { version = "0.4", optional = true }
+libdisplay-info = { git = "https://github.com/PolyMeilex/libdisplay-info-rs", branch = "libdisplay-0.4", optional = true }
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }
 insta = { version = "1.49.0", features = ["json", "yaml"] }
-fuser = "0.21.0"
-tempfile = "3.27.0"
 lact-daemon = { path = ".", features= ["mock"] }
 
 [build-dependencies]

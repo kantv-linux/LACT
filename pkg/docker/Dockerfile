@@ -19,4 +19,4 @@ RUN apt update -y && apt install -y libdrm-amdgpu1 libdrm-radeon1 libdrm-intel1 
 
 COPY --from=builder /usr/local/bin/lact /usr/local/bin/lact
 
-CMD ["lact", "daemon"]
+CMD ["lact", "cli", "stats"]

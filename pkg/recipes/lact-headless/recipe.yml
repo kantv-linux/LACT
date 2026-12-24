@@ -1,9 +1,9 @@
 metadata:
   name: lact-headless
-  description: GPU control utility
+  description: Read-only GPU info and monitoring tool
   arch: x86_64
   license: MIT
-  version: 0.10.3
+  version: 0.10.2
   maintainer: ilya-zlobintsev
   url: https://github.com/ilya-zlobintsev/lact
   source:

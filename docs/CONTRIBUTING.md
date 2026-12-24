@@ -14,7 +14,7 @@ Do not make others to talk to a bot, or force them to understand blocks of LLM-g
   - Use Simplified Technical English
   - Be practical and focused with the context provided, only relevant information
   - Your goal is to describe the problem and means to reproduce, not to solve it
-  - Usually, the most important piece of information for daemon-related problems is the snapshot. Attach it with the user's consent.
+  - Usually, the most important piece of information for display/detection problems is the snapshot. Attach it with the user's consent.
 
 
 ### Contributing code
@@ -33,10 +33,8 @@ LACT is entirely written in Rust, but depends on several C libraries. See [READM
 
 For development builds, it is enough to simply run `cargo build`, `make` is not necessary. 
 
-Often times you might want to test local daemon changes togther with the UI. To do so, you can do the following:
-- Stop the system daemon (if installed)
-- `cargo build && sudo ./target/debug/lact daemon` in one terminal
-- `cargo run` in another terminal to run the GUI
+The GUI runs the read-only backend in-process (`run_embedded`), so there is no
+system service to stop or start — just `cargo run`.
 
 ## Hardware
 
@@ -46,11 +44,11 @@ When making changes, please make as few assumptions as possible about the hardwa
 
 One example of this is that certain GPU generations only report fan speed as an absolute RPM value, while others only report it as a percentage value, and most report both. The code needs to be able to handle such edge cases gracefully.
 
-It is possible to run the GUI pointed to a device snapshot. This only works for simulating AMD cards. With the daemon stopped, you can run something like this:
+It is possible to run the GUI pointed to a device snapshot. This only works for simulating AMD cards. You can run something like this:
 ```
-_LACT_DRM_SYSFS_PATH=./lact-daemon/src/tests/data/amd/rx9070 cargo run
+_LACT_DRM_SYSFS_PATH=./tests/snapshots/amd/rx7800xt cargo run
 ```
-This will display the UI mostly the way it looks on that device (though some things will be missing). It is also readonly, applying settings is not supported.
+This will display the UI mostly the way it looks on that device (though some things will be missing).
 
 ## Tests
 

@@ -1,34 +1,27 @@
 mod drm;
 
-use super::{CommonControllerInfo, DEFAULT_FAN_INTERVAL_MS, FanControlHandle, GpuController};
-use crate::server::gpu_controller::common::{
-    fan_control::FanCurveExt,
-    fdinfo::{self, DrmUtilMap},
-};
+use super::{CommonControllerInfo, GpuController};
+use crate::server::gpu_controller::common::fdinfo::{self, DrmUtilMap};
 use amdgpu_sysfs::{
     error::Error,
     gpu_handle::{
-        CommitHandle, GpuHandle, PerformanceLevel, PowerLevelId, PowerLevelKind, PowerLevels,
-        fan_control::FanCurve as PmfwCurve,
-        overdrive::{ClocksTable, ClocksTableGen},
+        GpuHandle, PowerLevelId, PowerLevelKind, PowerLevels,
         power_profile_mode::PowerProfileModesTable,
     },
-    hw_mon::{FanControlMethod, HwMon, Temperature},
+    hw_mon::{HwMon, Temperature},
     sysfs::SysFS,
 };
-use anyhow::{Context, anyhow, bail};
+use futures::future::LocalBoxFuture;
+use anyhow::{Context, anyhow};
 #[cfg(feature = "mock")]
 use drm::mock::MockDrmProvider;
 use drm::{DrmProvider, amdgpu::AmdGpuDrmProvider};
-use futures::{FutureExt, future::LocalBoxFuture};
 use indexmap::IndexMap;
 use lact_schema::{
     ActivePowerStates, AmdCacheInstance, AmdUmaCarveout, CacheInfo, CacheType, ClocksInfo,
     ClockspeedStats, DeviceApiInfo, DeviceFlag, DeviceInfo, DeviceStats, DeviceType, DrmInfo,
-    FanControlMode, FanStats, LinkInfo, NvidiaThermalInfo, PmfwInfo, PowerState, PowerStates,
-    PowerStats, ProcessList, ProcessUtilizationType, TemperatureEntry, TemperatureKey,
-    VoltageStats, VramStats,
-    config::{ClocksConfiguration, FanControlSettings, FanCurve, GpuConfig},
+    FanStats, LinkInfo, NvidiaThermalInfo, PmfwInfo, PowerState, PowerStates, PowerStats,
+    ProcessList, ProcessUtilizationType, TemperatureEntry, TemperatureKey, VoltageStats, VramStats,
 };
 #[cfg(feature = "display-info")]
 use lact_schema::{DisplayConnector, DisplaysInfo};
@@ -37,19 +30,15 @@ use libdrm_amdgpu_sys::{LibDrmAmdgpu, PCI};
 use std::{
     cell::RefCell,
     cmp,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    rc::Rc,
-    time::Duration,
 };
-use std::{collections::BTreeMap, fs, time::Instant};
-use tokio::{select, sync::Notify, time::sleep};
-use tracing::{debug, error, info, trace, warn};
+use std::{collections::BTreeMap, fs};
+use tracing::{debug, trace, warn};
 
 /// RDNA3 - minimum family with PMFW
 const AMDGPU_FAMILY_GC_11_0_0: u32 = 145;
 
-const FAN_CONTROL_RETRIES: u32 = 10;
 const MAX_PSTATE_READ_ATTEMPTS: u32 = 5;
 const HSA_CACHE_TYPE_DATA: u32 = 0x0000_0001;
 const HSA_CACHE_TYPE_INSTRUCTION: u32 = 0x0000_0002;
@@ -69,7 +58,6 @@ pub struct AmdGpuController {
     handle: GpuHandle,
     drm_handle: Option<Box<dyn DrmProvider>>,
     common: CommonControllerInfo,
-    fan_control_handle: RefCell<Option<FanControlHandle>>,
     last_drm_util: RefCell<Option<DrmUtilMap>>,
     gpu_pcie_port_bus: Option<PCI::BUS_INFO>,
 }
@@ -114,7 +102,6 @@ impl AmdGpuController {
             handle,
             drm_handle,
             common,
-            fan_control_handle: RefCell::new(None),
             last_drm_util: RefCell::new(None),
             gpu_pcie_port_bus,
         })
@@ -124,323 +111,7 @@ impl AmdGpuController {
         self.handle.hw_monitors.first().and_then(|mon| f(mon).ok())
     }
 
-    async fn set_static_fan_control(&self, static_speed: f32) -> anyhow::Result<Vec<CommitHandle>> {
-        // Stop existing task to set static speed
-        self.stop_fan_control(false).await?;
-
-        let mut commit_handles = Vec::new();
-
-        // Use PMFW curve functionality for static speed when it is available
-        if let Ok(current_curve) = self.handle.get_fan_curve() {
-            if let Ok(true) = self.handle.get_fan_zero_rpm_enable() {
-                match self.handle.set_fan_zero_rpm_enable(false) {
-                    Ok(zero_rpm_commit) => {
-                        commit_handles.push(zero_rpm_commit);
-                    }
-                    Err(err) => {
-                        error!("could not disable zero RPM mode for static fan control: {err}");
-                    }
-                }
-            }
-
-            let allowed_ranges = current_curve.allowed_ranges.clone().ok_or_else(|| {
-                anyhow!("The GPU does not allow setting custom fan values (is overdrive enabled?)")
-            })?;
-            let min_temperature = allowed_ranges.temperature_range.start();
-            let max_temperature = allowed_ranges.temperature_range.end();
-
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-            let custom_pwm = (f32::from(*allowed_ranges.speed_range.end()) * static_speed) as u8;
-            let static_pwm = cmp::max(*allowed_ranges.speed_range.start(), custom_pwm);
-
-            let mut points = vec![(*min_temperature, static_pwm)];
-            for _ in 1..current_curve.points.len() {
-                points.push((*max_temperature, static_pwm));
-            }
-
-            let new_curve = PmfwCurve {
-                points: points.into_boxed_slice(),
-                allowed_ranges: Some(allowed_ranges),
-            };
-
-            debug!("setting static curve {new_curve:?}");
-
-            let curve_commit = self
-                .handle
-                .set_fan_curve(&new_curve)
-                .context("Could not set fan curve")?;
-            commit_handles.push(curve_commit);
-
-            Ok(commit_handles)
-        } else {
-            let hw_mon = self
-                .handle
-                .hw_monitors
-                .first()
-                .cloned()
-                .context("This GPU has no monitor")?;
-
-            hw_mon
-                .set_fan_control_method(FanControlMethod::Manual)
-                .context("Could not set fan control method")?;
-
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-            let static_pwm = (f32::from(u8::MAX) * static_speed) as u8;
-
-            hw_mon
-                .set_fan_pwm(static_pwm)
-                .context("could not set fan speed")?;
-
-            debug!("set fan speed to {}", static_speed);
-
-            Ok(vec![])
-        }
-    }
-
-    async fn start_curve_fan_control(
-        &self,
-        curve: FanCurve,
-        settings: FanControlSettings,
-    ) -> anyhow::Result<Option<CommitHandle>> {
-        // Use the PMFW curve functionality when it is available
-        // Otherwise, fall back to manual fan control via a task
-        if let Ok(current_curve) = self.handle.get_fan_curve() {
-            let new_curve = curve
-                .into_pmfw_curve(current_curve.clone())
-                .context("Invalid fan curve")?;
-
-            debug!("setting pmfw curve {new_curve:?}");
-
-            let commit_handle = self
-                .handle
-                .set_fan_curve(&new_curve)
-                .context("Could not set fan curve")?;
-
-            Ok(Some(commit_handle))
-        } else {
-            self.start_curve_fan_control_task(curve, settings).await?;
-            Ok(None)
-        }
-    }
-
-    async fn start_curve_fan_control_task(
-        &self,
-        curve: FanCurve,
-        settings: FanControlSettings,
-    ) -> anyhow::Result<()> {
-        // Stop existing task to re-apply new curve
-        self.stop_fan_control(false).await?;
-
-        let hw_mon = self
-            .handle
-            .hw_monitors
-            .first()
-            .cloned()
-            .context("This GPU has no monitor")?;
-
-        let interval_ms = settings.interval_ms.unwrap_or(DEFAULT_FAN_INTERVAL_MS);
-        let temp_key = settings.temperature_key.as_ref().map_or_else(
-            || TemperatureKey::default().to_string(),
-            ToString::to_string,
-        );
-        let temps = hw_mon.get_temps();
-        match temps.len() {
-            0 => return Err(anyhow!("GPU has no temperature reporting")),
-            1 => {
-                if settings.temperature_key.is_some() {
-                    warn!(
-                        "GPU has only one temperature sensor, 'temperature_key' setting will be ignored"
-                    );
-                }
-            }
-            _ => {
-                if !temps.contains_key(&temp_key) {
-                    return Err(anyhow!(
-                        "Sensor with name {temp_key} not found, available sensors: {}",
-                        temps
-                            .keys()
-                            .map(ToString::to_string)
-                            .collect::<Vec<String>>()
-                            .join(",")
-                    ));
-                }
-            }
-        }
-
-        hw_mon
-            .set_fan_control_method(FanControlMethod::Manual)
-            .context("Could not set fan control method")?;
-
-        let mut notify_guard = self
-            .fan_control_handle
-            .try_borrow_mut()
-            .map_err(|err| anyhow!("Lock error: {err}"))?;
-
-        let notify = Rc::new(Notify::new());
-        let task_notify = notify.clone();
-
-        debug!("spawning new fan control task");
-        let handle = tokio::task::spawn_local(async move {
-            let mut last_pwm = (None, Instant::now());
-            let mut last_temp = 0.0;
-
-            // If the fan speed could was able to be set at least once
-            let mut control_available = false;
-
-            let interval = Duration::from_millis(interval_ms);
-            let spindown_delay = Duration::from_millis(settings.spindown_delay_ms.unwrap_or(0));
-            #[allow(clippy::cast_precision_loss)]
-            let change_threshold = settings.change_threshold.unwrap_or(0) as f32;
-
-            let mut retries = 0;
-
-            loop {
-                select! {
-                    () = sleep(interval) => (),
-                    () = task_notify.notified() => break,
-                }
-
-                let mut temps = hw_mon.get_temps();
-                let temp = if temps.len() == 1 {
-                    temps.into_values().next().unwrap()
-                } else if let Some(value) = temps.remove(&temp_key) {
-                    value
-                } else {
-                    retries += 1;
-
-                    if retries == FAN_CONTROL_RETRIES {
-                        error!(
-                            "could not get temperature sensor {temp_key}, exiting fan control (reached max attempts)"
-                        );
-                        break;
-                    }
-                    error!(
-                        "could not get temperature sensor {temp_key} from {} sensors (assuming error is temporary, attempt {retries}/{FAN_CONTROL_RETRIES})",
-                        temps.len()
-                    );
-                    continue;
-                };
-
-                let current_temp = temp.current.expect("Missing temp");
-
-                if (last_temp - current_temp).abs() < change_threshold {
-                    trace!(
-                        "temperature changed from {last_temp}°C to {current_temp}°C, which is less than the {change_threshold}°C threshold, skipping speed adjustment"
-                    );
-                    continue;
-                }
-
-                let target_pwm = curve.pwm_at_temp(temp);
-                let now = Instant::now();
-
-                if let (Some(previous_pwm), previous_timestamp) = last_pwm {
-                    let diff = now - previous_timestamp;
-                    if target_pwm < previous_pwm && diff < spindown_delay {
-                        trace!(
-                            "delaying fan spindown ({}ms left)",
-                            spindown_delay.checked_sub(diff).unwrap().as_millis()
-                        );
-                        continue;
-                    }
-                }
-
-                last_pwm = (Some(target_pwm), now);
-                last_temp = current_temp;
-
-                trace!("fan control tick: setting pwm to {target_pwm}");
-
-                match hw_mon.set_fan_pwm(target_pwm) {
-                    Ok(()) => control_available = true,
-                    Err(err) => {
-                        error!("could not set fan speed: {err}");
-                        if control_available {
-                            retries += 1;
-
-                            if retries == FAN_CONTROL_RETRIES {
-                                error!(
-                                    "could not set fan speed after {retries} attempts, exiting fan control (reached max attempts)"
-                                );
-                                break;
-                            }
-
-                            info!(
-                                "fan control was previously available, assuming the error is temporary (attempt {retries}/{FAN_CONTROL_RETRIES})"
-                            );
-
-                            if !matches!(
-                                hw_mon.get_fan_control_method(),
-                                Ok(FanControlMethod::Manual),
-                            ) {
-                                info!(
-                                    "fan control method was changed externally, setting back to manual"
-                                );
-                                if let Err(err) =
-                                    hw_mon.set_fan_control_method(FanControlMethod::Manual)
-                                {
-                                    error!("could not set fan control back to manual: {err}");
-                                    break;
-                                }
-                            }
-                        } else {
-                            info!("disabling fan control");
-                            break;
-                        }
-                    }
-                }
-                retries = 0;
-            }
-            debug!("exited fan control task");
-
-            if let Err(err) = hw_mon.set_fan_control_method(FanControlMethod::Auto) {
-                error!("could not reset fan control back to auto: {err}");
-            }
-        });
-
-        *notify_guard = Some((notify, handle));
-
-        debug!("started fan control with interval {interval_ms}ms");
-
-        Ok(())
-    }
-
-    async fn stop_fan_control(&self, reset_mode: bool) -> anyhow::Result<()> {
-        let maybe_notify = self
-            .fan_control_handle
-            .try_borrow_mut()
-            .map_err(|err| anyhow!("Lock error: {err}"))?
-            .take();
-        if let Some((notify, handle)) = maybe_notify {
-            notify.notify_one();
-            handle.await?;
-        }
-
-        if reset_mode {
-            if self.handle.get_fan_curve().is_ok()
-                && let Err(err) = self.handle.reset_fan_curve()
-            {
-                warn!("could not reset fan curve: {err:#}");
-            }
-
-            if let Some(hw_mon) = self.handle.hw_monitors.first().cloned()
-                && let Ok(current_control) = hw_mon.get_fan_control_method()
-                && !matches!(current_control, FanControlMethod::Auto)
-            {
-                hw_mon
-                    .set_fan_control_method(FanControlMethod::Auto)
-                    .context("Could not set fan control back to automatic")?;
-            }
-        }
-
-        Ok(())
-    }
-
-    fn get_power_states_kind(
-        &self,
-        gpu_config: Option<&GpuConfig>,
-        kind: PowerLevelKind,
-        attempt: u32,
-    ) -> Vec<PowerState> {
-        let enabled_states = gpu_config.and_then(|gpu| gpu.power_states.get(&kind));
+    fn get_power_states_kind(&self, kind: PowerLevelKind, attempt: u32) -> Vec<PowerState> {
         let levels = self
             .handle
             .get_clock_levels(kind)
@@ -456,25 +127,17 @@ impl AmdGpuController {
                 .any(|level| level.value >= u64::from(u16::MAX))
         {
             debug!("GPU reported nonsensical {kind:?} power state values, retrying: {levels:?}");
-            return self.get_power_states_kind(gpu_config, kind, attempt + 1);
+            return self.get_power_states_kind(kind, attempt + 1);
         }
 
         levels
             .levels
             .into_iter()
-            .map(|level| {
-                let enabled = match level.id {
-                    PowerLevelId::Index(index) => {
-                        enabled_states.is_none_or(|enabled| enabled.contains(&index))
-                    }
-                    PowerLevelId::Sleep => true,
-                };
-                PowerState {
-                    enabled,
-                    min_value: None,
-                    value: level.value,
-                    id: Some(level.id),
-                }
+            .map(|level| PowerState {
+                enabled: true,
+                min_value: None,
+                value: level.value,
+                id: Some(level.id),
             })
             .collect()
     }
@@ -673,28 +336,6 @@ impl AmdGpuController {
         None
     }
 
-    fn prepare_clocks_table(&self) -> (Result<CommitHandle, Error>, bool) {
-        let performance_level_available = match self.handle.get_power_force_performance_level() {
-            Ok(_) => true,
-            Err(err) if err.is_not_found() => false,
-            Err(err) => return (Err(err), false),
-        };
-
-        let reset_handle = if performance_level_available {
-            self.handle
-                .set_power_force_performance_level(PerformanceLevel::Auto)
-                .and_then(|()| {
-                    self.handle
-                        .set_power_force_performance_level(PerformanceLevel::Manual)
-                })
-                .and_then(|()| self.handle.reset_clocks_table())
-        } else {
-            self.handle.reset_clocks_table()
-        };
-
-        (reset_handle, performance_level_available)
-    }
-
     fn vbios_path(&self) -> anyhow::Result<PathBuf> {
         let path = self
             .debugfs_path()
@@ -835,7 +476,7 @@ impl GpuController for AmdGpuController {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn get_stats(&self, gpu_config: Option<&GpuConfig>) -> DeviceStats {
+    fn get_stats(&self) -> DeviceStats {
         let metrics = GpuMetrics::get_from_sysfs_path(self.handle.get_path()).ok();
         let metrics = metrics.as_ref();
 
@@ -986,17 +627,15 @@ impl GpuController for AmdGpuController {
             }
         }
 
-        let fan_settings = gpu_config.and_then(|config| config.fan_control_settings.as_ref());
         DeviceStats {
             fan: FanStats {
-                control_enabled: gpu_config.is_some_and(|config| config.fan_control_enabled),
-                control_mode: fan_settings.map(|settings| settings.mode),
-                static_speed: fan_settings.and_then(|settings| settings.static_speed),
-                curve: fan_settings
-                    .and_then(|settings| settings.curve.as_ref().map(|curve| curve.0.clone())),
-                spindown_delay_ms: fan_settings.and_then(|settings| settings.spindown_delay_ms),
-                change_threshold: fan_settings.and_then(|settings| settings.change_threshold),
-                temperature_key: fan_settings.and_then(|settings| settings.temperature_key.clone()),
+                control_enabled: false,
+                control_mode: None,
+                static_speed: None,
+                curve: None,
+                spindown_delay_ms: None,
+                change_threshold: None,
+                temperature_key: None,
                 auto_threshold: None,
                 speed_current: self.hw_mon_and_then(HwMon::get_fan_current).or_else(|| {
                     metrics
@@ -1101,7 +740,7 @@ impl GpuController for AmdGpuController {
         }
     }
 
-    fn get_clocks_info(&self, _gpu_config: Option<&GpuConfig>) -> anyhow::Result<ClocksInfo> {
+    fn get_clocks_info(&self) -> anyhow::Result<ClocksInfo> {
         let clocks_table = self
             .handle
             .get_clocks_table()
@@ -1110,374 +749,14 @@ impl GpuController for AmdGpuController {
         Ok(clocks_table.into())
     }
 
-    fn get_power_states(&self, gpu_config: Option<&GpuConfig>) -> PowerStates {
-        let core = self.get_power_states_kind(gpu_config, PowerLevelKind::CoreClock, 0);
-        let vram = self.get_power_states_kind(gpu_config, PowerLevelKind::MemoryClock, 0);
+    fn get_power_states(&self) -> PowerStates {
+        let core = self.get_power_states_kind(PowerLevelKind::CoreClock, 0);
+        let vram = self.get_power_states_kind(PowerLevelKind::MemoryClock, 0);
         PowerStates { core, vram }
     }
 
     fn get_power_profile_modes(&self) -> anyhow::Result<PowerProfileModesTable> {
         Ok(self.handle.get_power_profile_modes()?)
-    }
-
-    fn reset_pmfw_settings(&self) {
-        let handle = &self.handle;
-        if self.handle.get_fan_target_temperature().is_ok()
-            && let Err(err) = handle.reset_fan_target_temperature()
-        {
-            warn!("Could not reset target temperature: {err:#}");
-        }
-
-        if self.handle.get_fan_acoustic_target().is_ok()
-            && let Err(err) = handle.reset_fan_acoustic_target()
-        {
-            warn!("Could not reset acoustic target: {err:#}");
-        }
-
-        if self.handle.get_fan_acoustic_limit().is_ok()
-            && let Err(err) = handle.reset_fan_acoustic_limit()
-        {
-            warn!("Could not reset acoustic limit: {err:#}");
-        }
-
-        if self.handle.get_fan_minimum_pwm().is_ok()
-            && let Err(err) = handle.reset_fan_minimum_pwm()
-        {
-            warn!("Could not reset minimum pwm: {err:#}");
-        }
-    }
-
-    fn vbios_dump(&self) -> anyhow::Result<Vec<u8>> {
-        let path = self.vbios_path()?;
-        fs::read(path).context("Could not read VBIOS file")
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn apply_config<'a>(&'a self, config: &'a GpuConfig) -> LocalBoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(async {
-            let mut commit_handles = VecDeque::new();
-            let is_core_clocks_used = config.is_core_clocks_used();
-            let (reset_handle, performance_level_available) = self.prepare_clocks_table();
-
-            // Reset the clocks table, commit if no further changes are expected
-            if let Ok(commit_handle) = reset_handle
-                && !is_core_clocks_used
-            {
-                commit_handle.commit().ok();
-            }
-
-            if !config.fan_control_enabled {
-                self.stop_fan_control(true)
-                    .await
-                    .context("Failed to stop fan control")?;
-            }
-
-            if is_core_clocks_used {
-                match self.handle.get_clocks_table() {
-                    Ok(original_table) => {
-                        let mut table = original_table.clone();
-                        apply_clocks_config_to_table(&config.clocks_configuration, &mut table)
-                            .context("Failed to apply clocks configuration to table")?;
-
-                        debug!(
-                            "writing clocks commands: {:#?}",
-                            table
-                                .get_commands(&original_table)
-                                .context("Failed to get table commands")?
-                        );
-
-                        let handle = self
-                            .handle
-                            .set_clocks_table(&table)
-                            .context("Could not write clocks table")
-                            .with_context(|| {
-                                format!(
-                                    "Clocks table commands: {:?}",
-                                    table.get_commands(&original_table)
-                                )
-                            })?;
-                        commit_handles.push_back(handle);
-                    }
-                    Err(err) => {
-                        error!(
-                            "custom clock settings are present but will be ignored, could not get clocks table: {err}"
-                        );
-                    }
-                }
-            }
-
-            if let Some(mode_index) = config.power_profile_mode_index {
-                if config.performance_level != Some(PerformanceLevel::Manual) {
-                    return Err(anyhow!(
-                        "Performance level has to be set to `manual` to use power profile modes"
-                    ));
-                }
-
-                if config.custom_power_profile_mode_hueristics.is_empty() {
-                    self.handle
-                        .set_active_power_profile_mode(mode_index)
-                        .context("Failed to set active power profile mode")?;
-                } else {
-                    self.handle
-                        .set_custom_power_profile_mode_heuristics(
-                            &config.custom_power_profile_mode_hueristics,
-                        )
-                        .context("Failed to set custom power profile mode heuristics")?;
-                }
-            }
-
-            if config.fan_control_enabled {
-                if let Some(ref settings) = config.fan_control_settings {
-                    match settings.mode {
-                        lact_schema::FanControlMode::Static => {
-                            let fan_handles = self
-                                .set_static_fan_control(
-                                    settings
-                                        .static_speed
-                                        .context("Static fan speed not provided")?,
-                                )
-                                .await
-                                .context("Failed to set static fan control")?;
-
-                            for handle in fan_handles {
-                                commit_handles.push_front(handle);
-                            }
-                        }
-                        lact_schema::FanControlMode::Curve => {
-                            let curve =
-                                settings.curve.as_ref().context("Fan curve not provided")?;
-                            if curve.0.is_empty() {
-                                return Err(anyhow!("Cannot use empty fan curve"));
-                            }
-
-                            if let Some(commit_handle) = self
-                                .start_curve_fan_control(curve.clone(), settings.clone())
-                                .await
-                                .context("Failed to set curve fan control")?
-                            {
-                                commit_handles.push_front(commit_handle);
-                            }
-                        }
-                    }
-                } else {
-                    return Err(anyhow!(
-                        "Trying to enable fan control with no settings provided"
-                    ));
-                }
-            } else {
-                let pmfw = &config.pmfw_options;
-                if let Some(acoustic_limit) = pmfw.acoustic_limit
-                    && self
-                        .handle
-                        .get_fan_acoustic_limit()
-                        .context("Could not get acoustic limit")?
-                        .current
-                        != acoustic_limit
-                {
-                    let commit_handle = self
-                        .handle
-                        .set_fan_acoustic_limit(acoustic_limit)
-                        .context("Could not set acoustic limit")?;
-                    commit_handles.push_front(commit_handle);
-                }
-
-                if let Some(acoustic_target) = pmfw.acoustic_target
-                    && self
-                        .handle
-                        .get_fan_acoustic_target()
-                        .context("Could not get acoustic target")?
-                        .current
-                        != acoustic_target
-                {
-                    let commit_handle = self
-                        .handle
-                        .set_fan_acoustic_target(acoustic_target)
-                        .context("Could not set acoustic target")?;
-                    commit_handles.push_front(commit_handle);
-                }
-
-                if let Some(target_temperature) = pmfw.target_temperature
-                    && self
-                        .handle
-                        .get_fan_target_temperature()
-                        .context("Could not get target temperature")?
-                        .current
-                        != target_temperature
-                {
-                    let commit_handle = self
-                        .handle
-                        .set_fan_target_temperature(target_temperature)
-                        .context("Could not set target temperature")?;
-                    commit_handles.push_front(commit_handle);
-                }
-
-                if let Some(minimum_pwm) = pmfw.minimum_pwm
-                    && self
-                        .handle
-                        .get_fan_minimum_pwm()
-                        .context("Could not get minimum pwm")?
-                        .current
-                        != minimum_pwm
-                {
-                    let commit_handle = self
-                        .handle
-                        .set_fan_minimum_pwm(minimum_pwm)
-                        .context("Could not set minimum pwm")?;
-                    commit_handles.push_front(commit_handle);
-                }
-            }
-
-            // Unlike the other PMFW options, zero rpm should be applied with a custom curve as well (but not in static mode)
-            if !(config.fan_control_enabled
-                && config
-                    .fan_control_settings
-                    .as_ref()
-                    .is_some_and(|fan| fan.mode == FanControlMode::Static))
-            {
-                if let Some(zero_rpm) = config.pmfw_options.zero_rpm {
-                    match self.handle.get_fan_zero_rpm_enable() {
-                        Ok(current_zero_rpm) => {
-                            if current_zero_rpm != zero_rpm {
-                                let commit_handle = self
-                                    .handle
-                                    .set_fan_zero_rpm_enable(zero_rpm)
-                                    .context("Could not set zero RPM mode")?;
-                                commit_handles.push_front(commit_handle);
-                            }
-                        }
-                        Err(err) => {
-                            error!(
-                                "zero RPM is present in the config, but not available on the GPU: {err}"
-                            );
-                        }
-                    }
-                }
-
-                if let Some(zero_rpm_threshold) = config.pmfw_options.zero_rpm_threshold {
-                    match self.handle.get_fan_zero_rpm_stop_temperature() {
-                        Ok(current_threshold) => {
-                            if current_threshold.current != zero_rpm_threshold {
-                                let commit_handle = self
-                                    .handle
-                                    .set_fan_zero_rpm_stop_temperature(zero_rpm_threshold)
-                                    .context("Could not set zero RPM temperature")?;
-                                commit_handles.push_front(commit_handle);
-                            }
-                        }
-                        Err(err) => {
-                            error!(
-                                "zero RPM threshold is present in the config, but not available on the GPU: {err}"
-                            );
-                        }
-                    }
-                }
-            }
-
-            #[allow(clippy::float_cmp)]
-            if let Some(configured_cap) = config.power_cap {
-                let hw_mon = self.first_hw_mon()?;
-
-                match (hw_mon.get_power_cap_min(), hw_mon.get_power_cap_max()) {
-                    (Ok(min), Ok(max)) => {
-                        let clamped_cap = configured_cap.clamp(min, max);
-
-                        #[expect(
-                            clippy::float_cmp,
-                            reason = "we care if the value was chagned at all"
-                        )]
-                        if clamped_cap != configured_cap {
-                            warn!(
-                                "Power cap {configured_cap}W was outside of the allowed range, clamped to {clamped_cap}W"
-                            );
-                        }
-
-                        hw_mon.set_power_cap(clamped_cap).with_context(|| {
-                            format!("Failed to set power cap: {configured_cap}")
-                        })?;
-                    }
-                    (Err(err), _) | (_, Err(err)) => {
-                        bail!("Could not read allowed power cap range: {err:#}");
-                    }
-                }
-            } else if let Ok(hw_mon) = self.first_hw_mon()
-                && let Ok(default_cap) = hw_mon.get_power_cap_default()
-                && let Ok(current_cap) = hw_mon.get_power_cap()
-                && current_cap != default_cap
-            {
-                hw_mon.set_power_cap(default_cap).with_context(|| {
-                    format!("Failed to set power cap to default cap: {default_cap}")
-                })?;
-            }
-
-            for handle in commit_handles {
-                handle.commit()?;
-            }
-
-            if performance_level_available {
-                self.handle
-                    .set_power_force_performance_level(
-                        config.performance_level.unwrap_or(PerformanceLevel::Auto),
-                    )
-                    .context("Failed to set power performance level")?;
-            }
-
-            for (kind, states) in &config.power_states {
-                if config.performance_level != Some(PerformanceLevel::Manual) {
-                    return Err(anyhow!(
-                        "Performance level has to be set to `manual` to configure power states"
-                    ));
-                }
-
-                self.handle
-                    .set_enabled_power_levels(*kind, states)
-                    .with_context(|| format!("Could not set {kind:?} power states"))?;
-            }
-
-            if let Some(uma_carveout) = config.uma_carveout {
-                let current_carveout = self
-                    .handle
-                    .get_current_uma_carveout()
-                    .context("Could not get current UMA carveout")?;
-
-                if uma_carveout != current_carveout {
-                    self.handle
-                        .set_uma_carveout(uma_carveout)
-                        .context("Could not apply UMA carveout")?;
-                }
-            }
-
-            Ok(())
-        })
-    }
-
-    fn reset_clocks(&self) -> anyhow::Result<()> {
-        if self.handle.get_clocks_table().is_err() {
-            return Ok(());
-        }
-
-        let previous_performance_level = self.handle.get_power_force_performance_level().ok();
-        let (commit_handle, _) = self.prepare_clocks_table();
-        commit_handle?.commit()?;
-
-        if let Some(level) = previous_performance_level {
-            self.handle
-                .set_power_force_performance_level(level)
-                .context("Failed to restore power performance level")?;
-        }
-
-        Ok(())
-    }
-
-    fn cleanup(&self) -> LocalBoxFuture<'_, ()> {
-        async {
-            if let Some((fan_notify, fan_handle)) = self.fan_control_handle.take() {
-                debug!("sending stop notification to old fan control task");
-                fan_notify.notify_one();
-                fan_handle.await.unwrap();
-                debug!("finished controller cleanup");
-            }
-        }
-        .boxed_local()
     }
 
     fn process_list(&self) -> anyhow::Result<ProcessList> {
@@ -1556,176 +835,6 @@ fn parse_dp_link_settings(contents: &str) -> anyhow::Result<Option<(u16, u32)>> 
     };
 
     Ok(Some((lanes, bandwidth)))
-}
-
-fn apply_clocks_config_to_table(
-    config: &ClocksConfiguration,
-    table: &mut ClocksTableGen,
-) -> anyhow::Result<()> {
-    if let ClocksTableGen::Rdna(table) = table {
-        // Avoid writing settings to the clocks table except the user-specified ones
-        // There is an issue on some GPU models where the default values are actually outside of the allowed range
-        // See https://github.com/sibradzic/amdgpu-clocks/issues/32#issuecomment-829953519 (part 2) for an example
-        table.clear();
-
-        // Normalize the VDDC curve - make sure all of the values are within the allowed range
-        table.normalize_vddc_curve();
-
-        match config.voltage_offset {
-            Some(offset) => table.set_voltage_offset(offset)?,
-            None => table.voltage_offset = None,
-        }
-
-        if let Some(offset) = config.gpu_clock_offsets.get(&0) {
-            table.sclk_offset = Some(*offset);
-        }
-    }
-
-    if let Some(min_clockspeed) = config.min_core_clock {
-        table.set_min_sclk(min_clockspeed)?;
-    }
-    if let Some(min_clockspeed) = config.min_memory_clock {
-        table.set_min_mclk(min_clockspeed)?;
-    }
-    if let Some(min_voltage) = config.min_voltage {
-        table.set_min_voltage(min_voltage)?;
-    }
-
-    if let Some(clockspeed) = config.max_core_clock {
-        table.set_max_sclk(clockspeed)?;
-    }
-    if let Some(clockspeed) = config.max_memory_clock {
-        table.set_max_mclk(clockspeed)?;
-    }
-    if let Some(voltage) = config.max_voltage {
-        table.set_max_voltage(voltage)?;
-    }
-
-    if !config.gpu_vf_curve.is_empty() {
-        // Validate first
-        for (i, point) in &config.gpu_vf_curve {
-            if let Some(clockspeed) = point.clockspeed {
-                let range = match table {
-                    ClocksTableGen::Gcn(table) => table.od_range.sclk,
-                    ClocksTableGen::Rdna(table) => table
-                        .od_range
-                        .curve_sclk_points
-                        .get(*i as usize)
-                        .copied()
-                        .unwrap_or_default(),
-                };
-                let (min, max) = range.into_full().context("SCLK range not present")?;
-
-                if !(min..=max).contains(&clockspeed) {
-                    bail!("Clockspeed {clockspeed} is not in the allowed range {min}-{max}");
-                }
-            }
-
-            if let Some(voltage) = point.voltage {
-                let range = match table {
-                    ClocksTableGen::Gcn(table) => table.od_range.vddc,
-                    ClocksTableGen::Rdna(table) => table
-                        .od_range
-                        .curve_voltage_points
-                        .get(*i as usize)
-                        .copied(),
-                };
-                let (min, max) = range
-                    .unwrap_or_default()
-                    .into_full()
-                    .context("Voltage range not present")?;
-
-                if !(min..=max).contains(&voltage) {
-                    bail!("Voltage {voltage} is not in the allowed range {min}-{max}");
-                }
-            }
-        }
-
-        let points = match table {
-            ClocksTableGen::Gcn(table) => &mut table.sclk_levels,
-            ClocksTableGen::Rdna(table) => &mut table.vddc_curve,
-        };
-        for (i, point) in &config.gpu_vf_curve {
-            let level = points
-                .get_mut(*i as usize)
-                .with_context(|| format!("GPU does not have a p-state {i}"))?;
-
-            if let Some(clockspeed) = point.clockspeed {
-                level.clockspeed = clockspeed;
-            }
-
-            if let Some(voltage) = point.voltage {
-                level.voltage = voltage;
-            }
-        }
-
-        // Apply RDNA1 OD_SCLK options in addition to the vddc curve
-        if let ClocksTableGen::Rdna(table) = table {
-            if let Some(min_clock) = config.gpu_vf_curve.get(&0) {
-                table.current_sclk_range.min = min_clock.clockspeed;
-            }
-
-            #[allow(clippy::cast_possible_truncation)]
-            if let Some(max_clock) = config.gpu_vf_curve.get(&(table.vddc_curve.len() as u8 - 1)) {
-                table.current_sclk_range.max = max_clock.clockspeed;
-            }
-        }
-    }
-
-    if !config.mem_vf_curve.is_empty() {
-        match table {
-            ClocksTableGen::Gcn(table) => {
-                // Validate first
-                for (_, point) in &config.mem_vf_curve {
-                    if let Some(clockspeed) = point.clockspeed {
-                        let (min, max) = table
-                            .od_range
-                            .mclk
-                            .unwrap_or_default()
-                            .into_full()
-                            .context("MCLK range not present")?;
-
-                        if !(min..=max).contains(&clockspeed) {
-                            bail!(
-                                "Memory clockspeed {clockspeed} is not in the allowed range {min}-{max}"
-                            );
-                        }
-                    }
-
-                    if let Some(voltage) = point.voltage {
-                        let (min, max) = table
-                            .od_range
-                            .vddc
-                            .unwrap_or_default()
-                            .into_full()
-                            .context("Voltage range not present")?;
-
-                        if !(min..=max).contains(&voltage) {
-                            bail!("Voltage {voltage} is not in the allowed range {min}-{max}");
-                        }
-                    }
-                }
-
-                for (i, point) in &config.mem_vf_curve {
-                    let level = table
-                        .mclk_levels
-                        .get_mut(*i as usize)
-                        .with_context(|| format!("GPU does not have a p-state {i}"))?;
-
-                    if let Some(clockspeed) = point.clockspeed {
-                        level.clockspeed = clockspeed;
-                    }
-
-                    if let Some(voltage) = point.voltage {
-                        level.voltage = voltage;
-                    }
-                }
-            }
-            ClocksTableGen::Rdna(_) => bail!("VRAM VF curve not supported"),
-        }
-    }
-
-    Ok(())
 }
 
 fn read_cache_info_from_kfd(node_path: &Path) -> anyhow::Result<CacheInfo> {

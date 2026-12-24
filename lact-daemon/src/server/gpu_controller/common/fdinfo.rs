@@ -54,16 +54,22 @@ pub fn read_process_list(
                     let mut processed_client_ids = HashSet::new();
                     let mut memory_used = 0;
                     let mut anything_used = false;
+                    let mut has_presence = false;
 
                     for util in utils {
-                        if processed_client_ids.insert(util.client_id) {
-                            for (util_type, total_time) in util.total_time {
-                                supported_util_types.insert(util_type);
+                        match util {
+                            FdUtil::Stats(util) => {
+                                if processed_client_ids.insert(util.client_id) {
+                                    for (util_type, total_time) in util.total_time {
+                                        supported_util_types.insert(util_type);
 
-                                *pid_total_time.entry(util_type).or_default() += total_time;
-                                anything_used |= total_time > 0;
+                                        *pid_total_time.entry(util_type).or_default() += total_time;
+                                        anything_used |= total_time > 0;
+                                    }
+                                    memory_used += util.memory_used;
+                                }
                             }
-                            memory_used += util.memory_used;
+                            FdUtil::Presence => has_presence = true,
                         }
                     }
 
@@ -94,7 +100,11 @@ pub fn read_process_list(
                         }
                     }
 
-                    if anything_used {
+                    // Processes with no recorded engine time are normally hidden, but a
+                    // client that holds a DRM fd while the kernel reports no stats at all
+                    // (e.g. nouveau) would otherwise leave the process list permanently
+                    // empty, so it is listed with what little is known about it.
+                    if anything_used || has_presence {
                         #[allow(clippy::cast_possible_wrap)]
                         let (name, args) = resolve_process_name((pid as i32).into())
                             .unwrap_or_else(|_| ("<Unknown>".to_owned(), String::new()));
@@ -146,12 +156,21 @@ pub fn read_process_list(
     })
 }
 
+/// What one of a process's DRM fds contributed to the process list.
+enum FdUtil {
+    /// Per-client stats parsed from the fd's fdinfo.
+    Stats(ProcessDrmUtil),
+    /// The fd is on a DRM device, but fdinfo carried no stats because the
+    /// driver does not implement per-client fdinfo (e.g. nouveau).
+    Presence,
+}
+
 fn collect_proc_util<'a>(
     pid_path: &Path,
     dri_paths: &'a [PathBuf],
     vram_keys: &'a [&str],
     engines: EngineUtilTypes,
-) -> anyhow::Result<impl Iterator<Item = ProcessDrmUtil> + 'a> {
+) -> anyhow::Result<impl Iterator<Item = FdUtil> + 'a> {
     let fdinfo_root = pid_path.join("fdinfo");
     let dir = fs::read_dir(pid_path.join("fd"))?;
 
@@ -176,24 +195,29 @@ fn collect_proc_util<'a>(
 
             fdinfo_buf.clear();
 
-            File::open(&fdinfo_path)
+            match File::open(&fdinfo_path)
                 .and_then(|mut file| file.read_to_string(&mut fdinfo_buf))
-                .map_err(|err| {
+            {
+                Ok(_) => match parse_fdinfo(&fdinfo_buf, vram_keys, engines) {
+                    Ok(util) => Some(FdUtil::Stats(util)),
+                    Err(err) => {
+                        // Expected for drivers without per-client fdinfo; the fd still
+                        // proves the process is using the device.
+                        debug!(
+                            "could not parse fdinfo at {}: {err:#}",
+                            fdinfo_path.display()
+                        );
+                        Some(FdUtil::Presence)
+                    }
+                },
+                Err(err) => {
                     debug!(
                         "could not read fdinfo file at {}: {err}",
                         fdinfo_path.display()
                     );
-                })
-                .ok()?;
-
-            parse_fdinfo(&fdinfo_buf, vram_keys, engines)
-                .map_err(|err| {
-                    warn!(
-                        "could not parse fdinfo at {}: {err:#}",
-                        fdinfo_path.display()
-                    );
-                })
-                .ok()
+                    Some(FdUtil::Presence)
+                }
+            }
         });
 
     Ok(iter)

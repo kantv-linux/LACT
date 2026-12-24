@@ -11,9 +11,6 @@ finish-args:
   - --socket=fallback-x11
   - --socket=wayland
   - --device=dri
-  - --talk-name=org.freedesktop.Flatpak
-  - --system-talk-name=org.freedesktop.systemd1
-  - --filesystem=/run/lactd.sock
 cleanup:
   - /include
   - /share/vulkan/registry
@@ -90,24 +87,6 @@ modules:
               project-id: 223257
               url-template: https://github.com/KhronosGroup/OpenCL-Headers/archive/v$version/OpenCL-Headers-v$version.tar.gz
 
-  - name: flatbox
-    buildsystem: simple
-    build-commands:
-      - install -Dm755 flatbox -t /app/bin/
-    sources:
-      - type: archive
-        only-arches:
-          - x86_64
-        url: https://github.com/ilya-zlobintsev/flatbox/releases/download/v0.0.14/flatbox-Linux-musl-x86_64.tar.gz
-        strip-components: 0
-        sha256: b13ecb1cd79831c9c0cb56f61da9ad6abff188eb0909e3e98d243054418ad129
-      - type: archive
-        only-arches:
-          - aarch64
-        url: https://github.com/ilya-zlobintsev/flatbox/releases/download/v0.0.14/flatbox-Linux-musl-arm64.tar.gz
-        strip-components: 0
-        sha256: ecceae9d69593a465aeb39618cdd0799719fb704a836ffedd428a3349c095106
-
   - name: hwdata
     config-opts:
       - --datarootdir=/app/share
@@ -151,37 +130,4 @@ modules:
       - cargo --offline build -p lact --release
       - make install
       - install -Dm755 flatpak/startup.sh /app/bin/startup.sh
-      - install -Dm755 flatpak/daemon.sh /app/bin/daemon.sh
       - desktop-file-edit --set-key Exec --set-value startup.sh /app/share/applications/io.github.ilya_zlobintsev.LACT.desktop
-    modules:
-      - name: yad
-        config-opts:
-          - --enable-standalone
-          - --disable-icon-browser
-          - --disable-tools
-        sources:
-          - type: archive
-            url: https://github.com/v1cont/yad/releases/download/v15.0/yad-15.0.tar.xz
-            sha256: 7cf4dc136a643bf484ceab27d9b28a513624dffe38a08731132c0e4e24073772
-            x-checker-data:
-              type: anitya
-              project-id: 5280
-              url-template: https://github.com/v1cont/yad/releases/download/v$version/yad-$version.tar.xz
-        cleanup:
-          - /share/icons
-        modules:
-          - name: intltool
-            cleanup:
-              - '*'
-            sources:
-              - type: archive
-                url: https://launchpad.net/intltool/trunk/0.51.0/+download/intltool-0.51.0.tar.gz
-                mirror-urls:
-                  - https://sources.suse.com/SUSE:SLE-15-SP7:Update:BCI/000product/ca527df4d03bf96a67854a8ed2f0c64b/INCLUDED/SUSE:SLE-15-SP6:GA::intltool::45f77273c3f2ef792fa697b444183beb/intltool-0.51.0.tar.gz
-                  - https://mirror-hk.koddos.net/lfs/lfs-packages/12.0/intltool-0.51.0.tar.gz
-                  - https://gstreamer.freedesktop.org/src/mirror/intltool-0.51.0.tar.gz
-                sha256: 67c74d94196b153b774ab9f89b2fa6c6ba79352407037c8c14d5aeb334e959cd
-                x-checker-data:
-                  type: anitya
-                  project-id: 1385
-                  url-template: https://launchpad.net/intltool/trunk/$version/+download/intltool-$version.tar.gz

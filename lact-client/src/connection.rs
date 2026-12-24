@@ -1,4 +1,3 @@
-pub mod tcp;
 pub mod unix;
 
 use anyhow::anyhow;
@@ -7,9 +6,6 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 
 pub trait DaemonConnection {
     fn request<'a>(&'a mut self, payload: &'a str) -> BoxFuture<'a, anyhow::Result<String>>;
-
-    /// Establish a new connection to the same service
-    fn new_connection(&self) -> BoxFuture<'_, anyhow::Result<Box<dyn DaemonConnection>>>;
 }
 
 async fn request(

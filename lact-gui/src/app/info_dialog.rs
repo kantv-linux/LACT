@@ -16,8 +16,6 @@ pub enum InfoDialogId {
     #[default]
     Unknown,
     Error,
-    ResetConfigConfirmation,
-    EnablePstateConfigConfirmation,
 }
 
 #[derive(Clone, Debug, Default)]

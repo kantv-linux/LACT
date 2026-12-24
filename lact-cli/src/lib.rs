@@ -1,17 +1,13 @@
 mod subcommands;
 
-use crate::subcommands::{
-    current_auto_switch, current_profile, detach, info, list_gpus, list_profiles, power_limit,
-    reattach, set_auto_switch, set_profile, snapshot, stats,
-};
+use crate::subcommands::{info, list_gpus, snapshot, stats};
 use anyhow::{Context, Result, bail};
 use lact_client::DaemonClient;
 use lact_schema::{
-    args::cli::{CliArgs, CliCommand, ProfileAutoSwitchCommand, ProfileCommand},
+    args::cli::{CliArgs, CliCommand},
     clean_gpu_name,
-    config::GpuConfig,
-    request::ConfirmCommand,
 };
+use std::os::unix::net::UnixStream;
 
 pub fn run(args: CliArgs) -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -19,7 +15,7 @@ pub fn run(args: CliArgs) -> Result<()> {
         .build()
         .unwrap();
     rt.block_on(async move {
-        let client = DaemonClient::connect().await?;
+        let client = create_embedded_connection()?;
 
         let ctx = CliContext {
             client,
@@ -31,37 +27,22 @@ pub fn run(args: CliArgs) -> Result<()> {
             CliCommand::Info => info(ctx).await,
             CliCommand::Stats => stats(ctx).await,
             CliCommand::Snapshot => snapshot(ctx).await,
-            CliCommand::PowerLimit { cmd } => power_limit(ctx, cmd.as_ref()).await,
-            CliCommand::Profile(profile_args) => match &profile_args.subcommand {
-                None => current_profile(profile_args, ctx).await,
-                Some(profile_subcommand) => match profile_subcommand {
-                    ProfileCommand::List => list_profiles(profile_args, ctx).await,
-                    ProfileCommand::Get => current_profile(profile_args, ctx).await,
-                    ProfileCommand::Set(set_profile_args) => {
-                        set_profile(set_profile_args, ctx).await
-                    }
-                    ProfileCommand::AutoSwitch(auto_switch_args) => {
-                        match &auto_switch_args.subcommand {
-                            None => current_auto_switch(auto_switch_args, ctx).await,
-                            Some(auto_switch_command) => match auto_switch_command {
-                                ProfileAutoSwitchCommand::Get => {
-                                    current_auto_switch(auto_switch_args, ctx).await
-                                }
-                                ProfileAutoSwitchCommand::Enable => {
-                                    set_auto_switch(auto_switch_args, ctx, true).await
-                                }
-                                ProfileAutoSwitchCommand::Disable => {
-                                    set_auto_switch(auto_switch_args, ctx, false).await
-                                }
-                            },
-                        }
-                    }
-                },
-            },
-            CliCommand::Detach => detach(ctx).await,
-            CliCommand::Reattach => reattach(ctx).await,
         }
     })
+}
+
+fn create_embedded_connection() -> Result<DaemonClient> {
+    let (server_stream, client_stream) = UnixStream::pair()?;
+    client_stream.set_nonblocking(true)?;
+    server_stream.set_nonblocking(true)?;
+
+    std::thread::spawn(move || {
+        if let Err(err) = lact_daemon::run_embedded(server_stream) {
+            eprintln!("Builtin backend error: {err}");
+        }
+    });
+
+    DaemonClient::from_stream(client_stream, true).context("Could not create client")
 }
 
 struct CliContext<'a> {
@@ -111,42 +92,5 @@ impl CliContext<'_> {
                 Ok(first_entry.id.clone())
             }
         }
-    }
-
-    async fn edit_gpu_config(
-        &self,
-        gpu_id: &str,
-        f: impl FnOnce(&mut GpuConfig),
-    ) -> anyhow::Result<()> {
-        let mut config = self
-            .client
-            .get_gpu_config(gpu_id)
-            .await?
-            .unwrap_or_default();
-
-        f(&mut config);
-
-        self.client
-            .set_gpu_config(gpu_id, config)
-            .await
-            .context("Failed to apply config")?;
-
-        self.client
-            .confirm_pending_config(ConfirmCommand::Confirm)
-            .await
-            .context("Failed to confirm config")?;
-
-        Ok(())
-    }
-
-    async fn name_for_id(&self, gpu_id: &str) -> anyhow::Result<Option<String>> {
-        Ok(self
-            .client
-            .list_devices()
-            .await?
-            .into_iter()
-            .find(|entry| entry.id == gpu_id)
-            .and_then(|entry| entry.name)
-            .map(|name| clean_gpu_name(&name).to_owned()))
     }
 }
